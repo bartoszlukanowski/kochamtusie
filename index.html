@@ -3221,13 +3221,13 @@ let micCtx = null;
 let micSource = null;
 let micAnalyser = null;
 let micRaf = 0;
-let micNoise = 0.02;
-let micNoiseLow = 0.04;
+let micPeakNoise = 0.02;
 let micHot = 0;
 let micReadyAt = 0;
 let micLastBlow = 0;
+let micNeedQuiet = false;
 let micTime = null;
-let micFreq = null;
+let micMute = null;
 let holdFrom = 0;
 let holdRaf = 0;
 let holdGiven = 0;
@@ -3297,9 +3297,12 @@ function stopMic() {
     try { micSource.disconnect(); } catch (e) {}
     micSource = null;
   }
+  if (micMute) {
+    try { micMute.disconnect(); } catch (e) {}
+    micMute = null;
+  }
   micAnalyser = null;
   micTime = null;
-  micFreq = null;
   if (micStream) {
     micStream.getTracks().forEach((track) => track.stop());
     micStream = null;
@@ -3336,82 +3339,105 @@ function extinguishOne() {
   if (flames <= 0) finishCake();
 }
 
-function micLevel() {
+function micPeak() {
   micAnalyser.getByteTimeDomainData(micTime);
-  let sum = 0;
+  let peak = 0;
   for (let i = 0; i < micTime.length; i++) {
-    const v = (micTime[i] - 128) / 128;
-    sum += v * v;
+    const v = Math.abs(micTime[i] - 128) / 128;
+    if (v > peak) peak = v;
   }
-  return Math.sqrt(sum / micTime.length);
-}
-
-function micLow() {
-  micAnalyser.getByteFrequencyData(micFreq);
-  let sum = 0;
-  const n = Math.min(24, micFreq.length);
-  for (let i = 2; i < n; i++) sum += micFreq[i];
-  return sum / ((n - 2) * 255);
+  return peak;
 }
 
 function watchMic(now) {
   if (!micAnalyser || cakeDone) return;
-  const rms = micLevel();
-  const low = micLow();
+  if (micCtx && micCtx.state === "suspended") micCtx.resume().catch(() => {});
+  const peak = micPeak();
   if (now < micReadyAt) {
-    micNoise += (rms - micNoise) * 0.25;
-    micNoiseLow += (low - micNoiseLow) * 0.25;
+    micPeakNoise += (peak - micPeakNoise) * 0.3;
     micRaf = requestAnimationFrame(watchMic);
     return;
   }
-  if (now - micLastBlow < 1100) {
-    micHot = 0;
+  const gust = peak > 0.12 && peak > micPeakNoise + 0.08;
+  if (micNeedQuiet) {
+    if (!gust) micNeedQuiet = false;
     micRaf = requestAnimationFrame(watchMic);
     return;
   }
-  const gust = (low > 0.15 && low > micNoiseLow + 0.09) || (rms > 0.03 && rms > micNoise * 2.2);
   if (gust) {
     micHot += 1;
-    if (micHot >= 5) {
+    if (micHot >= 3) {
       micLastBlow = now;
       micHot = 0;
+      micNeedQuiet = true;
       extinguishOne();
     }
   } else {
     micHot = 0;
-    micNoise += (rms - micNoise) * 0.06;
-    micNoiseLow += (low - micNoiseLow) * 0.06;
+    micPeakNoise += (peak - micPeakNoise) * 0.05;
   }
   micRaf = requestAnimationFrame(watchMic);
 }
 
-function useMicFallback() {
+function useMicFallback(err) {
   micFallback = true;
   blowHint.hidden = false;
-  blowHint.textContent = "Przytrzymaj przycisk, żeby dmuchnąć";
+  const denied = err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError");
+  blowHint.textContent = denied
+    ? "Włącz mikrofon w Safari (aA), albo przytrzymaj przycisk"
+    : "Przytrzymaj przycisk, żeby dmuchnąć";
+}
+
+function openMicContext() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (audioCtx && audioCtx.state !== "closed") {
+    const old = audioCtx;
+    audioCtx = null;
+    songGain = null;
+    old.close().catch(() => {});
+  }
+  audioCtx = new Ctx();
+  songGain = audioCtx.createGain();
+  songGain.gain.value = 1;
+  songGain.connect(audioCtx.destination);
+  audioCtx.resume();
+  return audioCtx;
 }
 
 function armMic() {
   if (micAnalyser || cakeDone || !micStream || !micCtx) return;
+  if (micCtx.state !== "running") return;
   try {
+    const track = micStream.getAudioTracks()[0];
+    if (track && track.applyConstraints) {
+      track.applyConstraints({
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false
+      }).catch(() => {});
+      track.applyConstraints({ voiceIsolation: false }).catch(() => {});
+    }
     micSource = micCtx.createMediaStreamSource(micStream);
     micAnalyser = micCtx.createAnalyser();
-    micAnalyser.fftSize = 2048;
-    micAnalyser.smoothingTimeConstant = 0.35;
+    micAnalyser.fftSize = 512;
+    micAnalyser.smoothingTimeConstant = 0.15;
     micTime = new Uint8Array(micAnalyser.fftSize);
-    micFreq = new Uint8Array(micAnalyser.frequencyBinCount);
+    micMute = micCtx.createGain();
+    micMute.gain.value = 0;
     micSource.connect(micAnalyser);
+    micAnalyser.connect(micMute);
+    micMute.connect(micCtx.destination);
   } catch (e) {
     stopMic();
-    useMicFallback();
+    useMicFallback(e);
     return;
   }
-  micNoise = 0.02;
-  micNoiseLow = 0.04;
+  micPeakNoise = 0.02;
   micHot = 0;
-  micReadyAt = performance.now() + 400;
+  micNeedQuiet = false;
+  micReadyAt = performance.now() + 280;
   blowHint.hidden = false;
-  blowHint.textContent = "Dmuchnij w mikrofon";
+  blowHint.textContent = "Dmuchnij w mikrofon u dołu telefonu";
   micRaf = requestAnimationFrame(watchMic);
 }
 
@@ -3421,79 +3447,50 @@ function startMic(stream) {
     return;
   }
   micStream = stream;
-  micCtx = audio();
+  micCtx = audioCtx;
   const run = () => {
-    if (micCtx.state === "running") armMic();
+    if (micCtx && micCtx.state === "running") armMic();
     else {
       blowHint.hidden = false;
       blowHint.textContent = "Stuknij jeszcze raz i dmuchnij";
-      const again = () => {
-        blowBtn.removeEventListener("pointerdown", again);
-        micCtx.resume().then(armMic).catch(useMicFallback);
-      };
-      blowBtn.addEventListener("pointerdown", again);
     }
   };
   const pending = micCtx.resume();
   if (micCtx.state === "running") run();
-  else pending.then(run).catch(useMicFallback);
-}
-
-function askMic() {
-  const raw = {
-    audio: {
-      echoCancellation: { ideal: false },
-      noiseSuppression: { ideal: false },
-      autoGainControl: { ideal: false },
-      channelCount: { ideal: 1 }
-    }
-  };
-  const md = navigator.mediaDevices;
-  if (md && typeof md.getUserMedia === "function") {
-    return md.getUserMedia(raw).catch((err) => {
-      const name = err && err.name;
-      if (name === "OverconstrainedError" || name === "ConstraintError") {
-        return md.getUserMedia({ audio: true });
-      }
-      throw err;
-    });
-  }
-  const legacy = navigator.webkitGetUserMedia || navigator.mozGetUserMedia || navigator.getUserMedia;
-  if (!legacy) return Promise.reject(new Error("no-mic"));
-  return new Promise((resolve, reject) => legacy.call(navigator, { audio: true }, resolve, reject));
+  else pending.then(run).catch(() => useMicFallback());
 }
 
 function beginMic() {
   if (cakeDone || micStream || micFallback || micAsking) return;
+  const md = navigator.mediaDevices;
+  if (!md || typeof md.getUserMedia !== "function") {
+    useMicFallback();
+    return;
+  }
   if (navigator.audioSession) {
     try { navigator.audioSession.type = "play-and-record"; } catch (e) {}
   }
-  const ctx = audio();
-  if (ctx.state === "suspended") ctx.resume();
+  micCtx = openMicContext();
   micAsking = true;
-  askMic().then((stream) => {
+  md.getUserMedia({
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false
+    }
+  }).then((stream) => {
     startMic(stream);
-  }).catch(() => {
-    useMicFallback();
+  }).catch((err) => {
+    useMicFallback(err);
   }).finally(() => {
     micAsking = false;
   });
 }
 
-blowBtn.addEventListener("pointerdown", () => {
-  if (micFallback || cakeDone) return;
+function pokeMic() {
+  if (cakeDone || micFallback) return;
+  if (micCtx && micCtx.state === "suspended") micCtx.resume().then(armMic).catch(() => {});
   beginMic();
-});
-blowBtn.addEventListener("click", beginMic);
-
-function holdTick(now) {
-  if (!holdFrom || cakeDone || holdGiven) return;
-  if (now - holdFrom >= 750) {
-    holdGiven = 1;
-    extinguishOne();
-    return;
-  }
-  holdRaf = requestAnimationFrame(holdTick);
 }
 
 blowBtn.addEventListener("pointerdown", (e) => {
@@ -3504,6 +3501,18 @@ blowBtn.addEventListener("pointerdown", (e) => {
   holdFrom = performance.now();
   holdRaf = requestAnimationFrame(holdTick);
 });
+blowBtn.addEventListener("pointerup", pokeMic);
+blowBtn.addEventListener("click", pokeMic);
+
+function holdTick(now) {
+  if (!holdFrom || cakeDone || holdGiven) return;
+  if (now - holdFrom >= 750) {
+    holdGiven = 1;
+    extinguishOne();
+    return;
+  }
+  holdRaf = requestAnimationFrame(holdTick);
+}
 blowBtn.addEventListener("pointerup", stopHold);
 blowBtn.addEventListener("pointercancel", stopHold);
 blowBtn.addEventListener("contextmenu", (e) => {
